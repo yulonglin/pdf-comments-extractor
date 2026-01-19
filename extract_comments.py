@@ -8,9 +8,15 @@ a well-formatted Markdown file with threading and highlighted text.
 
 import sys
 import argparse
+import logging
 import re
+import traceback
+from collections import deque
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Any
+
+# Configure logging
+logger = logging.getLogger(__name__)
 
 try:
     import PyPDF2
@@ -32,52 +38,60 @@ class CommentExtractor:
         if not self.pdf_path.exists():
             raise FileNotFoundError(f"PDF file not found: {pdf_path}")
     
-    def extract_annotations(self):
-        """Extract all annotations from the PDF."""
-        with open(self.pdf_path, 'rb') as file:
-            pdf_reader = PyPDF2.PdfReader(file)
-            
-            obj_to_idx = {}
-            
-            for page_num in range(len(pdf_reader.pages)):
-                page = pdf_reader.pages[page_num]
-                
-                if '/Annots' not in page:
-                    continue
-                
-                annots = page['/Annots']
-                if hasattr(annots, 'get_object'):
-                    annots = annots.get_object()
-                
-                for annot in annots:
-                    annot_ref = annot if hasattr(annot, 'indirect_reference') else None
-                    annot_obj = annot.get_object() if hasattr(annot, 'get_object') else annot
-                    
-                    content = annot_obj.get('/Contents', '')
-                    if not content:
+    def extract_annotations(self) -> None:
+        """Extract all annotations from the PDF.
+
+        Raises:
+            ValueError: If the PDF file is invalid or corrupted.
+        """
+        try:
+            with open(self.pdf_path, 'rb') as file:
+                pdf_reader = PyPDF2.PdfReader(file)
+
+                obj_to_idx: Dict[str, int] = {}
+
+                for page_num in range(len(pdf_reader.pages)):
+                    page = pdf_reader.pages[page_num]
+
+                    if '/Annots' not in page:
                         continue
-                    
-                    idx = len(self.comments)
-                    if annot_ref:
-                        obj_to_idx[str(annot_ref)] = idx
-                    
-                    self.comments.append({
-                        'idx': idx,
-                        'page': page_num + 1,
-                        'type': str(annot_obj.get('/Subtype', '')).replace('/', '') or 'Unknown',
-                        'content': content,
-                        'in_reply_to_obj': str(annot_obj.get('/IRT')) if annot_obj.get('/IRT') else None,
-                        'in_reply_to_idx': None,
-                        'rect': annot_obj.get('/Rect'),
-                        'highlighted_text': None
-                    })
-            
-            # Resolve reply-to references
-            for comment in self.comments:
-                if comment['in_reply_to_obj']:
-                    comment['in_reply_to_idx'] = obj_to_idx.get(comment['in_reply_to_obj'])
+
+                    annots = page['/Annots']
+                    if hasattr(annots, 'get_object'):
+                        annots = annots.get_object()
+
+                    for annot in annots:
+                        annot_ref = annot if hasattr(annot, 'indirect_reference') else None
+                        annot_obj = annot.get_object() if hasattr(annot, 'get_object') else annot
+
+                        content = annot_obj.get('/Contents', '')
+                        if not content:
+                            continue
+
+                        idx = len(self.comments)
+                        if annot_ref:
+                            obj_to_idx[str(annot_ref)] = idx
+
+                        self.comments.append({
+                            'idx': idx,
+                            'page': page_num + 1,
+                            'type': str(annot_obj.get('/Subtype', '')).replace('/', '') or 'Unknown',
+                            'content': content,
+                            'in_reply_to_obj': str(annot_obj.get('/IRT')) if annot_obj.get('/IRT') else None,
+                            'in_reply_to_idx': None,
+                            'rect': annot_obj.get('/Rect'),
+                            'highlighted_text': None
+                        })
+
+                # Resolve reply-to references
+                for comment in self.comments:
+                    if comment['in_reply_to_obj']:
+                        comment['in_reply_to_idx'] = obj_to_idx.get(comment['in_reply_to_obj'])
+
+        except PyPDF2.errors.PdfReadError as e:
+            raise ValueError(f"Invalid or corrupted PDF file: {self.pdf_path}") from e
     
-    def extract_highlighted_text(self):
+    def extract_highlighted_text(self) -> None:
         """Extract the text that was highlighted for each annotation."""
         with pdfplumber.open(self.pdf_path) as pdf:
             for comment in self.comments:
@@ -135,11 +149,14 @@ class CommentExtractor:
                     
                     comment['highlighted_text'] = text
                     
-                except Exception:
-                    # Silently skip problematic annotations
-                    pass
-    
-    def build_threads(self):
+                except (KeyError, IndexError, ValueError, TypeError) as e:
+                    # Log but continue processing other annotations
+                    logger.debug(
+                        f"Could not extract highlighted text for comment on page "
+                        f"{comment['page']}: {type(e).__name__}: {e}"
+                    )
+
+    def build_threads(self) -> None:
         """Organize comments into conversation threads."""
         used = set()
         
@@ -148,11 +165,11 @@ class CommentExtractor:
                 continue
             
             # Build thread using BFS
-            thread = []
-            queue = [comment]
-            
+            thread: List[Dict[str, Any]] = []
+            queue = deque([comment])
+
             while queue:
-                current = queue.pop(0)
+                current = queue.popleft()
                 if current['idx'] not in used:
                     thread.append(current)
                     used.add(current['idx'])
@@ -324,10 +341,12 @@ Examples:
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except Exception as e:
+    except ValueError as e:
+        # Includes invalid/corrupted PDF errors
         print(f"Error: {e}", file=sys.stderr)
-        import traceback
-        traceback.print_exc()
+        sys.exit(1)
+    except PyPDF2.errors.PdfReadError as e:
+        print(f"Error: Invalid or corrupted PDF: {e}", file=sys.stderr)
         sys.exit(1)
 
 
